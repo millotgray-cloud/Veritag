@@ -1,5 +1,12 @@
 import { createHmac, createPublicKey, randomBytes, timingSafeEqual, verify } from "node:crypto";
-import { Account, Keypair, Operation, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
+import {
+  Account,
+  Keypair,
+  Operation,
+  StrKey,
+  Transaction,
+  TransactionBuilder,
+} from "@stellar/stellar-sdk";
 import { base64UrlEncode, sha256 } from "@veritag/sdk";
 
 export interface AuthTokenPayload {
@@ -29,6 +36,28 @@ export interface Sep10ChallengeResponse {
   network_passphrase: string;
 }
 
+export interface Sep10VerifyOptions {
+  serverSecret?: string;
+  networkPassphrase: string;
+  homeDomain: string;
+  webAuthDomain?: string;
+  nowSeconds?: number;
+}
+
+export interface Sep10VerificationResult {
+  account: string;
+  homeDomain: string;
+  webAuthDomain: string;
+  nonce: string;
+  transactionHash: string;
+}
+
+export interface AuthServiceOptions {
+  appBaseUrl?: string;
+  rpId?: string;
+  allowRawP256Fallback?: boolean;
+}
+
 export interface PasskeyAssertionInput {
   publicKeyHex: string;
   authenticatorDataHex?: string;
@@ -40,12 +69,133 @@ const P256_SPKI_PREFIX = Buffer.from(
   "hex",
 );
 
+const ZERO_SECRET_PLACEHOLDER = "SAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+
+function decodeHex(input: string, errorCode: string): Buffer {
+  if (input.length === 0 || input.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(input)) {
+    throw new Error(errorCode);
+  }
+  return Buffer.from(input, "hex");
+}
+
+function decodeBase64(input: string, errorCode: string): Buffer {
+  const trimmed = input.trim();
+  if (trimmed.length === 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed)) {
+    throw new Error(errorCode);
+  }
+  return Buffer.from(trimmed, "base64");
+}
+
 export class AuthService {
   private readonly challenges = new Map<string, ChallengeRecord>();
   private readonly secret: string;
+  private readonly options: AuthServiceOptions;
 
-  constructor(jwtSecret: string) {
+  constructor(jwtSecret: string, options: AuthServiceOptions = {}) {
     this.secret = jwtSecret;
+    this.options = options;
+  }
+
+  private resolveSep10ServerKeypair(serverSecret?: string): Keypair {
+    if (
+      serverSecret &&
+      serverSecret !== ZERO_SECRET_PLACEHOLDER &&
+      StrKey.isValidEd25519SecretSeed(serverSecret)
+    ) {
+      return Keypair.fromSecret(serverSecret);
+    }
+    return Keypair.fromRawEd25519Seed(sha256(`veritag-sep10:${this.secret}`));
+  }
+
+  private hasValidSignature(tx: Transaction, keypair: Keypair): boolean {
+    const txHash = tx.hash();
+    const expectedHint = Buffer.from(keypair.signatureHint());
+    for (const decorated of tx.signatures) {
+      const hint = Buffer.from(decorated.hint.toBytes());
+      if (hint.length !== expectedHint.length || !hint.equals(expectedHint)) {
+        continue;
+      }
+      if (keypair.verify(txHash, Buffer.from(decorated.signature.toBytes()))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private getExpectedOrigin(): string {
+    if (!this.options.appBaseUrl) {
+      throw new Error("WebAuthnOriginNotConfigured");
+    }
+    let url: URL;
+    try {
+      url = new URL(this.options.appBaseUrl);
+    } catch {
+      throw new Error("WebAuthnOriginNotConfigured");
+    }
+    if (!url.origin || url.origin === "null") {
+      throw new Error("WebAuthnOriginNotConfigured");
+    }
+    return url.origin;
+  }
+
+  private getExpectedRpId(): string {
+    if (this.options.rpId) {
+      return this.options.rpId;
+    }
+    if (!this.options.appBaseUrl) {
+      throw new Error("WebAuthnRpIdNotConfigured");
+    }
+    try {
+      const url = new URL(this.options.appBaseUrl);
+      if (url.hostname) {
+        return url.hostname;
+      }
+    } catch {
+      // Fall through to the configuration error below.
+    }
+    throw new Error("WebAuthnRpIdNotConfigured");
+  }
+
+  private validateWebAuthnAssertion(
+    authenticatorData: Buffer,
+    clientDataJsonBytes: Buffer,
+    expectedChallengeB64: string,
+  ): void {
+    if (authenticatorData.length < 37) {
+      throw new Error("InvalidAuthenticatorData");
+    }
+
+    const rpIdHash = authenticatorData.subarray(0, 32);
+    const expectedRpIdHash = sha256(Buffer.from(this.getExpectedRpId(), "utf8"));
+    if (!timingSafeEqual(rpIdHash, expectedRpIdHash)) {
+      throw new Error("InvalidRpIdHash");
+    }
+
+    const flags = authenticatorData[32];
+    if (flags === undefined || (flags & 0x01) === 0) {
+      throw new Error("UserNotPresent");
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(clientDataJsonBytes.toString("utf8"));
+    } catch {
+      throw new Error("InvalidClientDataJson");
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("InvalidClientDataJson");
+    }
+
+    const clientData = parsed as Record<string, unknown>;
+    if (clientData.type !== "webauthn.get") {
+      throw new Error("InvalidWebAuthnType");
+    }
+    if (clientData.challenge !== expectedChallengeB64) {
+      throw new Error("ChallengeMismatch");
+    }
+    if (typeof clientData.origin !== "string" || clientData.origin !== this.getExpectedOrigin()) {
+      throw new Error("InvalidOrigin");
+    }
   }
 
   /**
@@ -57,12 +207,7 @@ export class AuthService {
       throw new Error("Invalid Stellar Ed25519 account address");
     }
 
-    const serverKeypair =
-      options.serverSecret &&
-      options.serverSecret !== "SAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4" &&
-      StrKey.isValidEd25519SecretSeed(options.serverSecret)
-        ? Keypair.fromSecret(options.serverSecret)
-        : Keypair.fromRawEd25519Seed(sha256(`veritag-sep10:${this.secret}`));
+    const serverKeypair = this.resolveSep10ServerKeypair(options.serverSecret);
 
     const timeoutSeconds = options.timeoutSeconds ?? 300;
     const nowSec = Math.floor(Date.now() / 1000);
@@ -101,6 +246,128 @@ export class AuthService {
     return {
       transaction: tx.toXDR(),
       network_passphrase: options.networkPassphrase,
+    };
+  }
+
+  /**
+   * Verifies a signed SEP-10 challenge transaction: server signature, sequence 0, valid
+   * timebounds, client auth manageData operation, web_auth_domain operation, and client signature.
+   */
+  verifySep10Challenge(
+    signedTxXdr: string,
+    options: Sep10VerifyOptions,
+  ): Sep10VerificationResult {
+    if (typeof signedTxXdr !== "string" || signedTxXdr.length === 0) {
+      throw new Error("InvalidSep10Transaction");
+    }
+
+    const homeDomain = options.homeDomain.trim();
+    if (!homeDomain) {
+      throw new Error("InvalidSep10HomeDomain");
+    }
+    const webAuthDomain = (options.webAuthDomain ?? homeDomain).trim();
+    if (!webAuthDomain) {
+      throw new Error("InvalidSep10WebAuthDomain");
+    }
+
+    let tx: Transaction;
+    try {
+      const parsed = TransactionBuilder.fromXdr(signedTxXdr, options.networkPassphrase);
+      if (!(parsed instanceof Transaction)) {
+        throw new Error("InvalidSep10Transaction");
+      }
+      tx = parsed;
+    } catch {
+      throw new Error("InvalidSep10Transaction");
+    }
+
+    const serverKeypair = this.resolveSep10ServerKeypair(options.serverSecret);
+    if (tx.source !== serverKeypair.publicKey()) {
+      throw new Error("InvalidSep10ServerAccount");
+    }
+    if (!this.hasValidSignature(tx, serverKeypair)) {
+      throw new Error("InvalidSep10ServerSignature");
+    }
+    if (tx.sequence !== "0") {
+      throw new Error("InvalidSep10Sequence");
+    }
+
+    const timeBounds = tx.timeBounds;
+    if (!timeBounds) {
+      throw new Error("InvalidSep10TimeBounds");
+    }
+    const minTime = Number(timeBounds.minTime);
+    const maxTime = Number(timeBounds.maxTime);
+    const nowSec = options.nowSeconds ?? Math.floor(Date.now() / 1000);
+    if (
+      !Number.isSafeInteger(minTime) ||
+      !Number.isSafeInteger(maxTime) ||
+      maxTime <= minTime ||
+      nowSec < minTime ||
+      nowSec > maxTime
+    ) {
+      throw new Error("InvalidSep10TimeBounds");
+    }
+
+    let account: string | undefined;
+    let nonce: string | undefined;
+    let webAuthDomainSource: string | undefined;
+    let webAuthDomainValue: string | undefined;
+    let authOpCount = 0;
+    let webAuthDomainCount = 0;
+    const operations = tx.operations;
+    if (operations.length < 2) {
+      throw new Error("InvalidSep10Operations");
+    }
+
+    for (const op of operations) {
+      if (op.type !== "manageData") {
+        throw new Error("InvalidSep10Operations");
+      }
+      const effectiveSource = op.source ?? tx.source;
+      if (op.name === `${homeDomain} auth`) {
+        authOpCount += 1;
+        if (authOpCount > 1 || !op.value || op.value.length === 0) {
+          throw new Error("InvalidSep10Operations");
+        }
+        if (!StrKey.isValidEd25519PublicKey(effectiveSource) || effectiveSource === tx.source) {
+          throw new Error("InvalidSep10Account");
+        }
+        account = effectiveSource;
+        nonce = Buffer.from(op.value).toString("utf8");
+      } else if (op.name === "web_auth_domain") {
+        webAuthDomainCount += 1;
+        if (webAuthDomainCount > 1) {
+          throw new Error("InvalidSep10Operations");
+        }
+        webAuthDomainSource = effectiveSource;
+        webAuthDomainValue = op.value ? Buffer.from(op.value).toString("utf8") : "";
+      } else {
+        throw new Error("InvalidSep10Operations");
+      }
+    }
+
+    if (authOpCount !== 1 || !account || !nonce) {
+      throw new Error("MissingSep10AuthOperation");
+    }
+    if (webAuthDomainCount !== 1 || webAuthDomainSource !== serverKeypair.publicKey()) {
+      throw new Error("InvalidSep10WebAuthDomain");
+    }
+    if (webAuthDomainValue !== webAuthDomain) {
+      throw new Error("InvalidSep10WebAuthDomain");
+    }
+
+    const clientKeypair = Keypair.fromPublicKey(account);
+    if (!this.hasValidSignature(tx, clientKeypair)) {
+      throw new Error("InvalidSep10ClientSignature");
+    }
+
+    return {
+      account,
+      homeDomain,
+      webAuthDomain,
+      nonce,
+      transactionHash: Buffer.from(tx.hash()).toString("hex"),
     };
   }
 
@@ -156,6 +423,9 @@ export class AuthService {
     const sigBytes = /^[0-9a-fA-F]{128}$/.test(signatureInput)
       ? Buffer.from(signatureInput, "hex")
       : Buffer.from(signatureInput, "base64");
+    if (sigBytes.length !== 64) {
+      throw new Error("InvalidSignature");
+    }
 
     if (StrKey.isValidEd25519PublicKey(challenge.account)) {
       const kp = Keypair.fromPublicKey(challenge.account);
@@ -170,6 +440,9 @@ export class AuthService {
     if (!passkeyAssertion?.publicKeyHex) {
       throw new Error("MissingPasskeyPublicKey");
     }
+    if (!/^[0-9a-fA-F]{130}$/.test(passkeyAssertion.publicKeyHex)) {
+      throw new Error("InvalidPasskeyPublicKey");
+    }
     const pubKeyBuf = Buffer.from(passkeyAssertion.publicKeyHex, "hex");
     if (pubKeyBuf.length !== 65 || pubKeyBuf[0] !== 0x04) {
       throw new Error("InvalidPasskeyPublicKey");
@@ -178,18 +451,30 @@ export class AuthService {
     const spkiDer = Buffer.concat([P256_SPKI_PREFIX, pubKeyBuf]);
     const keyObject = createPublicKey({ key: spkiDer, format: "der", type: "spki" });
 
+    const hasAuthenticatorData = passkeyAssertion.authenticatorDataHex !== undefined;
+    const hasClientData = passkeyAssertion.clientDataJsonBase64 !== undefined;
+    if (hasAuthenticatorData !== hasClientData) {
+      throw new Error("IncompleteWebAuthnAssertion");
+    }
+
     let signedPayload: Buffer;
-    if (passkeyAssertion.authenticatorDataHex && passkeyAssertion.clientDataJsonBase64) {
-      const authData = Buffer.from(passkeyAssertion.authenticatorDataHex, "hex");
-      const clientDataJson = Buffer.from(passkeyAssertion.clientDataJsonBase64, "base64");
+    if (hasAuthenticatorData && hasClientData) {
+      const authData = decodeHex(
+        passkeyAssertion.authenticatorDataHex ?? "",
+        "InvalidAuthenticatorData",
+      );
+      const clientDataJson = decodeBase64(
+        passkeyAssertion.clientDataJsonBase64 ?? "",
+        "InvalidClientDataJson",
+      );
       const expectedChallengeB64 = base64UrlEncode(Buffer.from(challenge.challengeHashHex, "hex"));
-      if (!clientDataJson.toString("utf8").includes(`"challenge":"${expectedChallengeB64}"`)) {
-        throw new Error("ChallengeMismatch");
-      }
+      this.validateWebAuthnAssertion(authData, clientDataJson, expectedChallengeB64);
       const clientDataHash = sha256(clientDataJson);
       signedPayload = Buffer.concat([authData, clientDataHash]);
-    } else {
+    } else if (this.options.allowRawP256Fallback) {
       signedPayload = Buffer.from(challenge.message, "utf8");
+    } else {
+      throw new Error("MissingWebAuthnAssertion");
     }
 
     const validP256 = verify(

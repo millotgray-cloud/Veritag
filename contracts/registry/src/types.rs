@@ -13,6 +13,9 @@ pub const MAX_WARRANTY_MONTHS: u32 = 120;
 /// Minimum cooldown period (in seconds) required between consecutive unit transfers.
 pub const TRANSFER_COOLDOWN_SECONDS: u64 = 24 * 60 * 60;
 
+/// Maximum custody checkpoints retained for a single batch.
+pub const MAX_CUSTODY_CHECKPOINTS: u32 = 64;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -45,6 +48,9 @@ pub enum RegistryError {
     WarrantyLimitReached = 26,
     TransferLimitReached = 27,
     TransferCooldownActive = 28,
+    CheckpointLimitReached = 29,
+    InvalidHardwareAttestation = 30,
+    HardwareCounterReplay = 31,
 }
 
 #[contracttype]
@@ -84,6 +90,7 @@ pub enum BrandAction {
     RevokeServiceCenter(Address),
     UpdateServiceCenterTier(Address, u32),
     ConfigureAdmins(BrandAdminConfig),
+    UpdateBatchMetadata(BytesN<32>, Option<BytesN<32>>),
 }
 
 #[contracttype]
@@ -94,6 +101,16 @@ pub struct BrandActionProposal {
     pub approvals: Vec<Address>,
     pub admin_generation: u32,
     pub executed: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CustodyCheckpoint {
+    pub actor: Address,
+    pub checkpoint_type: u32,
+    pub location_hash: BytesN<32>,
+    pub telemetry_hash: BytesN<32>,
+    pub recorded_at: u64,
 }
 
 #[contracttype]
@@ -174,6 +191,8 @@ pub struct Unit {
     pub claims_used: u32,
     pub history_len: u32,
     pub duplicate_attempts: u32,
+    pub hardware_pubkey: Option<BytesN<65>>,
+    pub last_tap_counter: u32,
 }
 
 #[contracttype]
@@ -192,6 +211,8 @@ pub struct UnitView {
     pub history_len: u32,
     pub duplicate_attempts: u32,
     pub batch_recalled: bool,
+    pub hardware_pubkey: Option<BytesN<65>>,
+    pub last_tap_counter: u32,
 }
 
 #[contracttype]

@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync } from "node:crypto";
 import { rmSync } from "node:fs";
 import { Keypair } from "@stellar/stellar-sdk";
 import { extractP256UncompressedPublicKey, parseVerifyPath } from "@veritag/sdk";
@@ -7,6 +7,7 @@ import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { JsonFileRepository } from "../src/db/repository.js";
 import { LocalDiskObjectStorage } from "../src/services/storage.js";
+import { buildWebAuthnAssertion } from "./webauthn.js";
 
 async function authenticateEd25519(app: ReturnType<typeof createApp>, kp: Keypair): Promise<string> {
   const chRes = await app.request("/v1/auth/challenge", {
@@ -28,6 +29,7 @@ async function authenticateEd25519(app: ReturnType<typeof createApp>, kp: Keypai
 async function createAndAuthPasskeyConsumer(
   app: ReturnType<typeof createApp>,
   credentialId: string,
+  config: ReturnType<typeof loadConfig>,
 ): Promise<{ walletAddress: string; token: string }> {
   const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const spkiDer = publicKey.export({ format: "der", type: "spki" });
@@ -48,11 +50,18 @@ async function createAndAuthPasskeyConsumer(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ account: wallet.walletAddress }),
   });
-  const challenge = (await chRes.json()) as { nonce: string; message: string };
+  const challenge = (await chRes.json()) as {
+    nonce: string;
+    message: string;
+    challengeHashHex: string;
+  };
 
-  const sig = sign("sha256", Buffer.from(challenge.message, "utf8"), {
-    key: privateKey,
-    dsaEncoding: "ieee-p1363",
+  const appBaseUrl = new URL(config.appBaseUrl);
+  const assertion = buildWebAuthnAssertion({
+    privateKey,
+    challengeHashHex: challenge.challengeHashHex,
+    rpId: appBaseUrl.hostname,
+    origin: appBaseUrl.origin,
   });
 
   const verRes = await app.request("/v1/auth/verify", {
@@ -60,8 +69,12 @@ async function createAndAuthPasskeyConsumer(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       nonce: challenge.nonce,
-      signature: sig.toString("hex"),
-      passkeyAssertion: { publicKeyHex: sec1Hex },
+      signature: assertion.signatureHex,
+      passkeyAssertion: {
+        publicKeyHex: sec1Hex,
+        authenticatorDataHex: assertion.authenticatorDataHex,
+        clientDataJsonBase64: assertion.clientDataJsonBase64,
+      },
     }),
   });
   expect(verRes.status).toBe(200);
@@ -160,8 +173,8 @@ describe("Full-Stack E2E Lifecycle (Brand + Passkey Consumers + Service Center)"
       expect(hashSecret).toBe(tag0.scratchSecret);
 
       // 4. Consumer Alice deploys Passkey Smart Wallet (C...) & activates unit
-      const alice = await createAndAuthPasskeyConsumer(app, "alice-passkey-01");
-      const bob = await createAndAuthPasskeyConsumer(app, "bob-passkey-02");
+      const alice = await createAndAuthPasskeyConsumer(app, "alice-passkey-01", config);
+      const bob = await createAndAuthPasskeyConsumer(app, "bob-passkey-02", config);
 
       const actRes = await app.request("/v1/activate", {
         method: "POST",

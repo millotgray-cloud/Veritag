@@ -33,6 +33,32 @@ pub fn compute_leaf(env: &Env, serial_hash: &BytesN<32>, secret_hash: &BytesN<32
     sha256_bytes(env, &bytes)
 }
 
+/// Builds the hardware tap attestation payload:
+/// `unit_id || owner_address_xdr || tap_counter.to_be_bytes()`.
+pub fn compute_hardware_challenge_payload(
+    env: &Env,
+    unit_id: &BytesN<32>,
+    owner: &Address,
+    tap_counter: u32,
+) -> Bytes {
+    let mut payload = Bytes::from_array(env, &unit_id.to_array());
+    payload.append(&owner.to_xdr(env));
+    payload.extend_from_array(&tap_counter.to_be_bytes());
+    payload
+}
+
+/// Computes the hardware tap attestation digest:
+/// `sha256(unit_id || owner_address_xdr || tap_counter.to_be_bytes())`.
+pub fn compute_hardware_challenge_digest(
+    env: &Env,
+    unit_id: &BytesN<32>,
+    owner: &Address,
+    tap_counter: u32,
+) -> BytesN<32> {
+    let payload = compute_hardware_challenge_payload(env, unit_id, owner, tap_counter);
+    sha256_bytes(env, &payload)
+}
+
 /// Computes sorted-pair internal node `sha256(min(a, b) || max(a, b))`.
 ///
 /// Sorting sibling pairs eliminates the need to pass directional left/right index vectors

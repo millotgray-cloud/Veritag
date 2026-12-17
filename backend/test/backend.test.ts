@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync } from "node:crypto";
 import { rmSync } from "node:fs";
 import {
   Account,
@@ -18,6 +18,7 @@ import { SlidingWindowRateLimiter } from "../src/services/auth.js";
 import { StellarFeeSponsorService } from "../src/services/relayer.js";
 import { isSafePublicDomain } from "../src/services/stellar-toml.js";
 import { LocalDiskObjectStorage } from "../src/services/storage.js";
+import { buildWebAuthnAssertion } from "./webauthn.js";
 
 async function authenticateKeypair(
   app: ReturnType<typeof createApp>,
@@ -367,7 +368,8 @@ describe("@veritag/backend API & services", () => {
 
     const tmpStorageDir = `.data/test-storage-${Date.now()}`;
     const storage = new LocalDiskObjectStorage(tmpStorageDir, "veritag-test");
-    const app = createApp({ storage });
+    const appBaseUrl = "http://localhost:3000";
+    const app = createApp({ storage, config: loadConfig({ APP_BASE_URL: appBaseUrl }) });
 
     try {
       const createRes = await app.request("/v1/wallets/passkey", {
@@ -395,22 +397,29 @@ describe("@veritag/backend API & services", () => {
         body: JSON.stringify({ account: wallet.walletAddress }),
       });
       expect(chRes.status).toBe(200);
-      const challenge = (await chRes.json()) as { nonce: string; message: string };
+      const challenge = (await chRes.json()) as {
+        nonce: string;
+        message: string;
+        challengeHashHex: string;
+      };
 
-      const p256Sig = sign(
-        "sha256",
-        Buffer.from(challenge.message, "utf8"),
-        { key: privateKey, dsaEncoding: "ieee-p1363" },
-      );
+      const assertion = buildWebAuthnAssertion({
+        privateKey,
+        challengeHashHex: challenge.challengeHashHex,
+        rpId: "localhost",
+        origin: appBaseUrl,
+      });
 
       const verRes = await app.request("/v1/auth/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           nonce: challenge.nonce,
-          signature: p256Sig.toString("hex"),
+          signature: assertion.signatureHex,
           passkeyAssertion: {
             publicKeyHex: uncompressedKey.toString("hex"),
+            authenticatorDataHex: assertion.authenticatorDataHex,
+            clientDataJsonBase64: assertion.clientDataJsonBase64,
           },
         }),
       });

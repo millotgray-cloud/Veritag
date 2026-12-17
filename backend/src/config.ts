@@ -14,6 +14,7 @@ export interface BackendConfig {
   rateLimitPerMin: number;
   maxSponsorStroopsPerUserWindow: number;
   appBaseUrl: string;
+  allowRawP256Fallback: boolean;
   s3Endpoint: string;
   s3Bucket: string;
   localStorageDir: string;
@@ -41,6 +42,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     rateLimitPerMin: Number(env.RATE_LIMIT_PER_MIN ?? 30),
     maxSponsorStroopsPerUserWindow: Number(env.MAX_SPONSOR_STROOPS_PER_HOUR ?? 10_000_000),
     appBaseUrl: env.APP_BASE_URL ?? "http://localhost:3000",
+    allowRawP256Fallback: env.ALLOW_RAW_P256_FALLBACK === "true",
     s3Endpoint: env.S3_ENDPOINT ?? "http://localhost:9000",
     s3Bucket: env.S3_BUCKET ?? "veritag-files",
     localStorageDir: env.LOCAL_STORAGE_DIR ?? ".data/storage",

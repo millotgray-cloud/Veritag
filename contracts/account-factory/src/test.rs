@@ -1,5 +1,6 @@
 use super::*;
-use soroban_sdk::testutils::Address as _;
+use soroban_sdk::testutils::{Address as _, Events as _};
+use soroban_sdk::Event;
 
 const PASSKEY_ACCOUNT_WASM: &[u8] =
     include_bytes!("../../../target/wasm32v1-none/release/passkey_account.wasm");
@@ -35,4 +36,32 @@ fn test_deterministic_address_prediction_and_deployment() {
     // Idempotent re-deploy returns the same address without failing
     let deployed_again = client.deploy(&salt_a, &cred_id, &pubkey, &None);
     assert_eq!(deployed_again, predicted_a);
+}
+
+#[test]
+fn test_upgrade_requires_factory_admin_and_emits_event() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let initial_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
+    let factory_id = env.register(
+        AccountFactoryContract,
+        (admin.clone(), initial_hash.clone()),
+    );
+    let client = AccountFactoryContractClient::new(&env, &factory_id);
+
+    env.set_auths(&[]);
+    assert!(client.try_upgrade(&initial_hash).is_err());
+
+    env.mock_all_auths();
+    client.upgrade(&initial_hash);
+    assert_eq!(
+        env.events().all(),
+        [ContractUpgraded {
+            new_wasm_hash: initial_hash,
+        }
+        .to_xdr(&env, &factory_id)]
+    );
+    let auths = env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, admin);
 }

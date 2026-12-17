@@ -189,6 +189,71 @@ const openapiSpec = {
     // ------------------------------------------------------------------
     // Authentication
     // ------------------------------------------------------------------
+    "/api/auth/sep10/challenge": {
+      get: {
+        tags: ["Auth"],
+        summary: "Issue a signed SEP-10 challenge transaction",
+        description:
+          "Returns a server-signed SEP-10 challenge transaction for a Stellar G… Ed25519 account with sequence 0 and manageData auth operations.",
+        parameters: [
+          {
+            name: "account",
+            in: "query",
+            required: true,
+            schema: { type: "string", example: "GCFG...ZELXR" },
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Signed SEP-10 challenge transaction XDR",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    transaction:        { type: "string" },
+                    network_passphrase: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
+          "400": { description: "Invalid account", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+        },
+      },
+    },
+
+    "/api/auth/sep10/token": {
+      post: {
+        tags: ["Auth"],
+        summary: "Verify a signed SEP-10 challenge and return JWT",
+        description:
+          "Validates the server signature, sequence 0, timebounds, client manageData auth operation, web_auth_domain operation, and client signature before issuing a Bearer JWT.",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["transaction"],
+                properties: {
+                  transaction: { type: "string", description: "Client-signed SEP-10 transaction XDR" },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "JWT token",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/JwtToken" } } },
+          },
+          "400": { description: "Missing transaction", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+          "401": { description: "Invalid SEP-10 challenge", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+        },
+      },
+    },
+
     "/v1/auth/challenge": {
       post: {
         tags: ["Auth"],
@@ -236,7 +301,7 @@ const openapiSpec = {
         tags: ["Auth"],
         summary: "Verify signature and return JWT",
         description:
-          "Verifies an Ed25519 signature (G… account) or P-256 WebAuthn assertion (C… account) and returns a Bearer JWT.",
+          "Verifies an Ed25519 signature (G… account) or a P-256 WebAuthn assertion with parsed clientDataJSON, origin, RP ID hash, and user presence checks (C… account), then returns a Bearer JWT.",
         requestBody: {
           required: true,
           content: {

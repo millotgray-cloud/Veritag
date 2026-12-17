@@ -1346,6 +1346,8 @@ dependencies = [
 name = "registry"
 version = "0.1.0"
 dependencies = [
+ "p256",
+ "sha2",
  "soroban-sdk",
 ]
 

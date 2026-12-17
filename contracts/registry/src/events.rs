@@ -4,6 +4,13 @@ use crate::types::{BrandAction, ClaimOutcome};
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgraded {
+    #[topic]
+    pub new_wasm_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrandActionProposed {
     #[topic]
     pub brand: Address,
@@ -89,6 +96,16 @@ pub struct BatchTransferLimitUpdated {
     #[topic]
     pub batch_id: BytesN<32>,
     pub max_transfers: Option<u32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchMetadataUpdated {
+    #[topic]
+    pub brand: Address,
+    #[topic]
+    pub batch_id: BytesN<32>,
+    pub metadata_cid: Option<BytesN<32>>,
 }
 
 #[contractevent]
@@ -211,4 +228,20 @@ pub struct BatchUnfrozen {
     pub brand: Address,
     #[topic]
     pub batch_id: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CustodyCheckpointRecorded {
+    #[topic]
+    pub brand: Address,
+    #[topic]
+    pub batch_id: BytesN<32>,
+    #[topic]
+    pub actor: Address,
+    pub sequence: u32,
+    pub checkpoint_type: u32,
+    pub location_hash: BytesN<32>,
+    pub telemetry_hash: BytesN<32>,
+    pub recorded_at: u64,
 }

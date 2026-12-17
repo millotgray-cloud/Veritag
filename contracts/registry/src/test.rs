@@ -1,19 +1,25 @@
 extern crate std;
 
+use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
+use sha2::{Digest, Sha256};
 use soroban_sdk::{
     events::Event,
     testutils::{
         storage::Persistent as _, Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke,
     },
+    xdr::ToXdr,
     Address, Bytes, BytesN, Env, IntoVal, String, Vec,
 };
 
 use crate::{
-    events::{BatchFrozen, BatchUnfrozen},
+    events::{
+        BatchFrozen, BatchMetadataUpdated, BatchUnfrozen, ContractUpgraded,
+        CustodyCheckpointRecorded,
+    },
     merkle::{compute_leaf, hash_pair, sha256_bytes, MAX_PROOF_DEPTH},
     storage::DataKey,
     types::{
-        ClaimOutcome, RegistryError, UnitStatus, VerifyStatus,
+        ClaimOutcome, CustodyCheckpoint, RegistryError, UnitStatus, VerifyStatus,
         DEFAULT_MAX_CLAIMS_PER_UNIT, SECONDS_PER_MONTH,
     },
     VeritagRegistry, VeritagRegistryClient,
@@ -1553,5 +1559,442 @@ fn test_freeze_preserves_unit_retirement_guard() {
     assert_eq!(
         f.client.try_file_claim(&unit_id, &f.service_center),
         Err(Ok(RegistryError::UnitRetired))
+    );
+}
+
+#[test]
+fn test_upgrade_requires_registry_admin_and_emits_event() {
+    let f = TestFixture::setup();
+    let wasm_hash = f.env.deployer().upload_contract_wasm(Bytes::new(&f.env));
+
+    f.env.set_auths(&[]);
+    assert!(f.client.try_upgrade(&wasm_hash).is_err());
+
+    f.env.mock_all_auths();
+    f.client.upgrade(&wasm_hash);
+    assert_eq!(
+        f.env.events().all(),
+        [ContractUpgraded {
+            new_wasm_hash: wasm_hash,
+        }
+        .to_xdr(&f.env, &f.contract_id)]
+    );
+    let auths = f.env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, f.admin);
+}
+
+#[test]
+fn test_update_batch_metadata_cid_and_multisig_action() {
+    use crate::types::{BrandAction, BrandAdminConfig};
+
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let batch_id = f.hash_str("METADATA-BATCH");
+    let (root, _) = f.build_sample_batch(1);
+    f.client
+        .commit_batch(&f.brand, &batch_id, &root, &12, &root, &1, &None, &None);
+
+    let first_metadata = f.hash_str("ipfs-v1");
+    f.client
+        .update_batch_metadata_cid(&f.brand, &batch_id, &Some(first_metadata.clone()));
+    assert_eq!(
+        f.client.get_batch_metadata_cid(&f.brand, &batch_id),
+        Some(first_metadata.clone())
+    );
+    assert_eq!(
+        f.env.events().all(),
+        [BatchMetadataUpdated {
+            brand: f.brand.clone(),
+            batch_id: batch_id.clone(),
+            metadata_cid: Some(first_metadata.clone()),
+        }
+        .to_xdr(&f.env, &f.contract_id)]
+    );
+
+    f.client.configure_brand_admins(
+        &f.brand,
+        &BrandAdminConfig {
+            admins: Vec::from_array(&f.env, [f.brand.clone(), f.bob.clone()]),
+            threshold: 2,
+        },
+    );
+    let second_metadata = f.hash_str("ipfs-v2");
+    assert_eq!(
+        f.client
+            .try_update_batch_metadata_cid(&f.brand, &batch_id, &Some(second_metadata.clone())),
+        Err(Ok(RegistryError::NotAuthorized))
+    );
+
+    let proposal_id = f.client.propose_brand_action(
+        &f.brand,
+        &f.brand,
+        &BrandAction::UpdateBatchMetadata(batch_id.clone(), Some(second_metadata.clone())),
+    );
+    assert_eq!(
+        f.client.get_batch_metadata_cid(&f.brand, &batch_id),
+        Some(first_metadata)
+    );
+    assert!(f
+        .client
+        .approve_brand_action(&f.bob, &f.brand, &proposal_id));
+    assert_eq!(
+        f.client.get_batch_metadata_cid(&f.brand, &batch_id),
+        Some(second_metadata)
+    );
+    assert!(
+        f.client
+            .get_brand_action(&f.brand, &proposal_id)
+            .unwrap()
+            .executed
+    );
+}
+
+#[test]
+fn test_custody_checkpoint_authorization_and_ordering() {
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let batch_id = f.hash_str("CUSTODY-ORDER");
+    let (root, _) = f.build_sample_batch(1);
+    f.client
+        .commit_batch(&f.brand, &batch_id, &root, &12, &root, &1, &None, &None);
+
+    assert_eq!(
+        f.client
+            .try_record_batch_checkpoint(&f.bob, &f.brand, &batch_id, &1, &root, &root,),
+        Err(Ok(RegistryError::NotAuthorized))
+    );
+
+    f.client.register_custody_actor(&f.brand, &f.bob);
+    assert!(f.client.is_custody_actor(&f.brand, &f.bob));
+
+    let location = f.hash_str("PORT-LAGOS");
+    let telemetry = f.hash_str("TEMP-4C");
+    assert_eq!(
+        f.client
+            .record_batch_checkpoint(&f.bob, &f.brand, &batch_id, &1, &location, &telemetry,),
+        0
+    );
+    assert_eq!(
+        f.env.events().all(),
+        [CustodyCheckpointRecorded {
+            brand: f.brand.clone(),
+            batch_id: batch_id.clone(),
+            actor: f.bob.clone(),
+            sequence: 0,
+            checkpoint_type: 1,
+            location_hash: location.clone(),
+            telemetry_hash: telemetry.clone(),
+            recorded_at: 1_700_000_000,
+        }
+        .to_xdr(&f.env, &f.contract_id)]
+    );
+
+    f.env.ledger().with_mut(|li| li.timestamp += 60);
+    assert_eq!(
+        f.client
+            .record_batch_checkpoint(&f.bob, &f.brand, &batch_id, &2, &root, &root,),
+        1
+    );
+    assert_eq!(f.client.get_batch_checkpoint_count(&f.brand, &batch_id), 2);
+    assert_eq!(
+        f.client.get_batch_checkpoints(&f.brand, &batch_id),
+        Vec::from_array(
+            &f.env,
+            [
+                CustodyCheckpoint {
+                    actor: f.bob.clone(),
+                    checkpoint_type: 1,
+                    location_hash: location.clone(),
+                    telemetry_hash: telemetry.clone(),
+                    recorded_at: 1_700_000_000,
+                },
+                CustodyCheckpoint {
+                    actor: f.bob.clone(),
+                    checkpoint_type: 2,
+                    location_hash: root.clone(),
+                    telemetry_hash: root,
+                    recorded_at: 1_700_000_060,
+                },
+            ]
+        )
+    );
+
+    f.client.revoke_custody_actor(&f.brand, &f.bob);
+    assert!(!f.client.is_custody_actor(&f.brand, &f.bob));
+    assert_eq!(
+        f.client
+            .try_record_batch_checkpoint(&f.bob, &f.brand, &batch_id, &3, &location, &location,),
+        Err(Ok(RegistryError::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_custody_checkpoint_rejects_expired_and_recalled_batches() {
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let (root, _) = f.build_sample_batch(1);
+    let expiry = 1_700_010_000;
+
+    let expired_batch = f.hash_str("CUSTODY-EXPIRED");
+    f.client.commit_batch(
+        &f.brand,
+        &expired_batch,
+        &root,
+        &12,
+        &root,
+        &1,
+        &Some(expiry),
+        &None,
+    );
+    f.client.register_custody_actor(&f.brand, &f.bob);
+    f.env.ledger().with_mut(|li| li.timestamp = expiry + 1);
+    assert_eq!(
+        f.client
+            .try_record_batch_checkpoint(&f.bob, &f.brand, &expired_batch, &1, &root, &root,),
+        Err(Ok(RegistryError::BatchExpired))
+    );
+
+    f.env.ledger().with_mut(|li| li.timestamp = 1_700_000_000);
+    let recalled_batch = f.hash_str("CUSTODY-RECALLED");
+    f.client.commit_batch(
+        &f.brand,
+        &recalled_batch,
+        &root,
+        &12,
+        &root,
+        &1,
+        &None,
+        &None,
+    );
+    f.client.recall_batch(&f.brand, &recalled_batch, &1, &root);
+    assert_eq!(
+        f.client
+            .try_record_batch_checkpoint(&f.bob, &f.brand, &recalled_batch, &1, &root, &root,),
+        Err(Ok(RegistryError::BatchRecalled))
+    );
+}
+
+fn generate_p256_keypair(env: &Env, seed_byte: u8) -> (SigningKey, BytesN<65>) {
+    let mut secret_bytes = [seed_byte; 32];
+    secret_bytes[0] = seed_byte.wrapping_add(1);
+    let signing_key = SigningKey::from_bytes((&secret_bytes).into()).unwrap();
+    let encoded = signing_key.verifying_key().to_encoded_point(false);
+    let mut pubkey_arr = [0u8; 65];
+    pubkey_arr.copy_from_slice(encoded.as_bytes());
+    (signing_key, BytesN::from_array(env, &pubkey_arr))
+}
+
+fn sign_hardware_challenge(
+    env: &Env,
+    signing_key: &SigningKey,
+    unit_id: &BytesN<32>,
+    owner: &Address,
+    tap_counter: u32,
+) -> BytesN<64> {
+    let digest = crate::merkle::compute_hardware_challenge_digest(env, unit_id, owner, tap_counter);
+    let signature: Signature = signing_key.sign_prehash(&digest.to_array()).unwrap();
+    let normalized = signature.normalize_s().unwrap_or(signature);
+    let mut signature_bytes = [0u8; 64];
+    signature_bytes.copy_from_slice(&normalized.to_bytes());
+    BytesN::from_array(env, &signature_bytes)
+}
+
+#[test]
+fn test_hardware_attestation_activation_binds_chip_key_and_counter() {
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let batch_id = f.hash_str("HARDWARE-ACTIVATION");
+    let (root, units) = f.build_sample_batch(2);
+    f.client
+        .commit_batch(&f.brand, &batch_id, &root, &12, &root, &2, &None, &None);
+
+    let (serial_hash, secret, _, proof) = &units[0];
+    let unit_id = f.client.compute_unit_id(&f.brand, &batch_id, serial_hash);
+
+    let digest = crate::merkle::compute_hardware_challenge_digest(&f.env, &unit_id, &f.alice, 7);
+    let owner_xdr = f.alice.clone().to_xdr(&f.env);
+    let owner_xdr_bytes: std::vec::Vec<u8> = owner_xdr.iter().collect();
+    let mut expected_payload = std::vec::Vec::new();
+    expected_payload.extend_from_slice(&unit_id.to_array());
+    expected_payload.extend_from_slice(&owner_xdr_bytes);
+    expected_payload.extend_from_slice(&7u32.to_be_bytes());
+    let expected_digest = Sha256::digest(&expected_payload);
+    assert_eq!(digest.to_array().as_slice(), &expected_digest[..]);
+
+    let (signing_key, chip_pubkey) = generate_p256_keypair(&f.env, 21);
+    let signature = sign_hardware_challenge(&f.env, &signing_key, &unit_id, &f.alice, 7);
+
+    let activated = f.client.activate_with_attestation(
+        &f.brand,
+        &batch_id,
+        serial_hash,
+        proof,
+        secret,
+        &f.alice,
+        &chip_pubkey,
+        &7,
+        &signature,
+    );
+    assert_eq!(activated, unit_id);
+
+    let view = f.client.get_unit(&unit_id).unwrap();
+    assert_eq!(view.hardware_pubkey, Some(chip_pubkey));
+    assert_eq!(view.last_tap_counter, 7);
+}
+
+#[test]
+fn test_hardware_attestation_rejects_wrong_key_and_invalid_pubkey() {
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let batch_id = f.hash_str("HARDWARE-REJECT");
+    let (root, units) = f.build_sample_batch(1);
+    f.client
+        .commit_batch(&f.brand, &batch_id, &root, &12, &root, &1, &None, &None);
+
+    let (serial_hash, secret, _, proof) = &units[0];
+    let unit_id = f.client.compute_unit_id(&f.brand, &batch_id, serial_hash);
+    let (_, chip_pubkey) = generate_p256_keypair(&f.env, 25);
+    let (wrong_key, _) = generate_p256_keypair(&f.env, 26);
+    let wrong_signature = sign_hardware_challenge(&f.env, &wrong_key, &unit_id, &f.alice, 1);
+
+    assert!(f
+        .client
+        .try_activate_with_attestation(
+            &f.brand,
+            &batch_id,
+            serial_hash,
+            proof,
+            secret,
+            &f.alice,
+            &chip_pubkey,
+            &1,
+            &wrong_signature,
+        )
+        .is_err());
+    assert!(f.client.get_unit(&unit_id).is_none());
+
+    let invalid_pubkey = BytesN::from_array(&f.env, &[0x02u8; 65]);
+    assert_eq!(
+        f.client.try_activate_with_attestation(
+            &f.brand,
+            &batch_id,
+            serial_hash,
+            proof,
+            secret,
+            &f.alice,
+            &invalid_pubkey,
+            &1,
+            &wrong_signature,
+        ),
+        Err(Ok(RegistryError::InvalidHardwareAttestation))
+    );
+    assert!(f.client.get_unit(&unit_id).is_none());
+}
+
+#[test]
+fn test_hardware_tap_rejects_replay_and_advances_counter() {
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let batch_id = f.hash_str("HARDWARE-TAPS");
+    let (root, units) = f.build_sample_batch(1);
+    f.client
+        .commit_batch(&f.brand, &batch_id, &root, &12, &root, &1, &None, &None);
+
+    let (serial_hash, secret, _, proof) = &units[0];
+    let unit_id = f.client.compute_unit_id(&f.brand, &batch_id, serial_hash);
+    let (signing_key, chip_pubkey) = generate_p256_keypair(&f.env, 29);
+    let activation_signature = sign_hardware_challenge(&f.env, &signing_key, &unit_id, &f.alice, 3);
+    f.client.activate_with_attestation(
+        &f.brand,
+        &batch_id,
+        serial_hash,
+        proof,
+        secret,
+        &f.alice,
+        &chip_pubkey,
+        &3,
+        &activation_signature,
+    );
+
+    assert_eq!(
+        f.client
+            .try_record_hardware_tap(&f.alice, &unit_id, &3, &activation_signature),
+        Err(Ok(RegistryError::HardwareCounterReplay))
+    );
+    assert_eq!(
+        f.client
+            .try_record_hardware_tap(&f.alice, &unit_id, &2, &activation_signature),
+        Err(Ok(RegistryError::HardwareCounterReplay))
+    );
+
+    let signature_4 = sign_hardware_challenge(&f.env, &signing_key, &unit_id, &f.alice, 4);
+    f.client
+        .record_hardware_tap(&f.alice, &unit_id, &4, &signature_4);
+    assert_eq!(f.client.get_unit(&unit_id).unwrap().last_tap_counter, 4);
+
+    assert_eq!(
+        f.client
+            .try_record_hardware_tap(&f.alice, &unit_id, &4, &signature_4),
+        Err(Ok(RegistryError::HardwareCounterReplay))
+    );
+
+    let (wrong_key, _) = generate_p256_keypair(&f.env, 31);
+    let wrong_signature = sign_hardware_challenge(&f.env, &wrong_key, &unit_id, &f.alice, 5);
+    assert!(f
+        .client
+        .try_record_hardware_tap(&f.alice, &unit_id, &5, &wrong_signature)
+        .is_err());
+    assert_eq!(f.client.get_unit(&unit_id).unwrap().last_tap_counter, 4);
+
+    let signature_5 = sign_hardware_challenge(&f.env, &signing_key, &unit_id, &f.alice, 5);
+    assert_eq!(
+        f.client
+            .try_record_hardware_tap(&f.bob, &unit_id, &5, &signature_5),
+        Err(Ok(RegistryError::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_hardware_attestation_normalizes_legacy_unit_storage() {
+    use soroban_sdk::{Map, Symbol, TryFromVal, Val};
+
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let batch_id = f.hash_str("HARDWARE-LEGACY");
+    let (root, units) = f.build_sample_batch(1);
+    f.client
+        .commit_batch(&f.brand, &batch_id, &root, &12, &root, &1, &None, &None);
+    let unit_id = f.client.activate(
+        &f.brand,
+        &batch_id,
+        &units[0].0,
+        &units[0].3,
+        &units[0].1,
+        &f.alice,
+    );
+
+    f.env.as_contract(&f.contract_id, || {
+        let unit = crate::storage::get_unit(&f.env, &unit_id).unwrap();
+        let value: Val = unit.into_val(&f.env);
+        let mut fields = Map::<Symbol, Val>::try_from_val(&f.env, &value).unwrap();
+        fields.remove(Symbol::new(&f.env, "hardware_pubkey"));
+        fields.remove(Symbol::new(&f.env, "last_tap_counter"));
+        f.env
+            .storage()
+            .persistent()
+            .set(&DataKey::Unit(unit_id.clone()), &fields);
+    });
+
+    let view = f.client.get_unit(&unit_id).unwrap();
+    assert_eq!(view.hardware_pubkey, None);
+    assert_eq!(view.last_tap_counter, 0);
+
+    let (signing_key, _) = generate_p256_keypair(&f.env, 33);
+    let signature = sign_hardware_challenge(&f.env, &signing_key, &unit_id, &f.alice, 1);
+    assert_eq!(
+        f.client
+            .try_record_hardware_tap(&f.alice, &unit_id, &1, &signature),
+        Err(Ok(RegistryError::InvalidHardwareAttestation))
     );
 }

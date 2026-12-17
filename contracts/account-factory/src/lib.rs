@@ -1,7 +1,7 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, Bytes, BytesN, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, Bytes, BytesN, Env,
 };
 
 const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280;
@@ -13,6 +13,13 @@ const INSTANCE_BUMP_AMOUNT: u32 = 518_400;
 pub enum FactoryError {
     NotInitialized = 1,
     InvalidPublicKey = 2,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgraded {
+    #[topic]
+    pub new_wasm_hash: BytesN<32>,
 }
 
 #[contracttype]
@@ -29,15 +36,30 @@ pub struct AccountFactoryContract;
 #[contractimpl]
 impl AccountFactoryContract {
     pub fn __constructor(env: Env, admin: Address, account_wasm_hash: BytesN<32>) {
-        env.storage()
-            .instance()
-            .set(&FactoryDataKey::Admin, &admin);
+        env.storage().instance().set(&FactoryDataKey::Admin, &admin);
         env.storage()
             .instance()
             .set(&FactoryDataKey::AccountWasmHash, &account_wasm_hash);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    /// Replaces the factory contract executable with an uploaded WASM hash (admin only).
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), FactoryError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&FactoryDataKey::Admin)
+            .ok_or(FactoryError::NotInitialized)?;
+        admin.require_auth();
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        ContractUpgraded { new_wasm_hash }.publish(&env);
+        Ok(())
     }
 
     /// Deterministically deploys a PasskeyAccountContract instance for `salt` or returns

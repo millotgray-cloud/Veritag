@@ -3,7 +3,8 @@ extern crate std;
 use super::*;
 use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
 use sha2::{Digest, Sha256};
-use soroban_sdk::testutils::Address as _;
+use soroban_sdk::testutils::{Address as _, Events as _};
+use soroban_sdk::Event;
 
 fn generate_p256_keypair(env: &Env, seed_byte: u8) -> (SigningKey, BytesN<65>) {
     let mut secret_bytes = [seed_byte; 32];
@@ -525,4 +526,33 @@ fn test_nonce_replay_rejects_assertion_with_multiple_nonce_challenges() {
         Err(Ok(AccountError::ChallengeMismatch))
     );
     assert_eq!(client.get_nonce(), 0);
+}
+
+#[test]
+fn test_upgrade_requires_self_authorization_and_emits_event() {
+    let env = Env::default();
+    let (_, public_key) = generate_p256_keypair(&env, 41);
+    let credential_id = Bytes::from_slice(&env, b"upgrade-credential");
+    let contract_id = env.register(
+        PasskeyAccountContract,
+        (credential_id, public_key, Option::<Address>::None),
+    );
+    let client = PasskeyAccountContractClient::new(&env, &contract_id);
+    let wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
+
+    env.set_auths(&[]);
+    assert!(client.try_upgrade(&wasm_hash).is_err());
+
+    env.mock_all_auths();
+    client.upgrade(&wasm_hash);
+    assert_eq!(
+        env.events().all(),
+        [ContractUpgraded {
+            new_wasm_hash: wasm_hash,
+        }
+        .to_xdr(&env, &contract_id)]
+    );
+    let auths = env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, contract_id);
 }

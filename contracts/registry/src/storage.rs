@@ -3,8 +3,9 @@ use soroban_sdk::{
 };
 
 use crate::types::{
-    Batch, BatchStatus, Brand, BrandActionProposal, BrandAdminConfig, Claim, Config, RecallInfo,
-    ServiceCenter, TransferOffer, Unit, UnitRetirement, SECONDS_PER_MONTH,
+    Batch, BatchStatus, Brand, BrandActionProposal, BrandAdminConfig, Claim, Config,
+    CustodyCheckpoint, RecallInfo, ServiceCenter, TransferOffer, Unit, UnitRetirement,
+    SECONDS_PER_MONTH,
 };
 
 /// Storage layout used before optional expiration was introduced.
@@ -61,6 +62,9 @@ pub enum DataKey {
     UnitRetirement(BytesN<32>),
     Offer(BytesN<32>),
     Claim(BytesN<32>, u32),
+    CustodyActor(Address, Address),
+    BatchCheckpointCount(Address, BytesN<32>),
+    BatchCheckpoint(Address, BytesN<32>, u32),
 }
 
 fn clamp_ttl(env: &Env, threshold: u32, extend_to: u32) -> (u32, u32) {
@@ -319,6 +323,79 @@ pub fn set_batch_recall_info(
     extend_batch_ttl(env, &key, warranty_months);
 }
 
+// --- Custody Checkpoints ---
+
+pub fn is_custody_actor(env: &Env, brand: &Address, actor: &Address) -> bool {
+    env.storage()
+        .persistent()
+        .get(&DataKey::CustodyActor(brand.clone(), actor.clone()))
+        .unwrap_or(false)
+}
+
+pub fn set_custody_actor(env: &Env, brand: &Address, actor: &Address, active: bool) {
+    let key = DataKey::CustodyActor(brand.clone(), actor.clone());
+    env.storage().persistent().set(&key, &active);
+    extend_persistent_baseline(env, &key);
+}
+
+pub fn get_batch_checkpoint_count(env: &Env, brand: &Address, batch_id: &BytesN<32>) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::BatchCheckpointCount(
+            brand.clone(),
+            batch_id.clone(),
+        ))
+        .unwrap_or(0)
+}
+
+pub fn set_batch_checkpoint_count(env: &Env, brand: &Address, batch_id: &BytesN<32>, count: u32) {
+    let key = DataKey::BatchCheckpointCount(brand.clone(), batch_id.clone());
+    env.storage().persistent().set(&key, &count);
+    extend_persistent_baseline(env, &key);
+}
+
+pub fn get_batch_checkpoint(
+    env: &Env,
+    brand: &Address,
+    batch_id: &BytesN<32>,
+    index: u32,
+) -> Option<CustodyCheckpoint> {
+    env.storage().persistent().get(&DataKey::BatchCheckpoint(
+        brand.clone(),
+        batch_id.clone(),
+        index,
+    ))
+}
+
+pub fn set_batch_checkpoint(
+    env: &Env,
+    brand: &Address,
+    batch_id: &BytesN<32>,
+    index: u32,
+    checkpoint: &CustodyCheckpoint,
+) {
+    let key = DataKey::BatchCheckpoint(brand.clone(), batch_id.clone(), index);
+    env.storage().persistent().set(&key, checkpoint);
+    extend_persistent_baseline(env, &key);
+}
+
+pub fn get_batch_checkpoints(
+    env: &Env,
+    brand: &Address,
+    batch_id: &BytesN<32>,
+) -> Vec<CustodyCheckpoint> {
+    let count = get_batch_checkpoint_count(env, brand, batch_id);
+    let mut checkpoints = Vec::new(env);
+    let mut index = 0u32;
+    while index < count {
+        if let Some(checkpoint) = get_batch_checkpoint(env, brand, batch_id, index) {
+            checkpoints.push_back(checkpoint);
+        }
+        index = index.saturating_add(1);
+    }
+    checkpoints
+}
+
 // --- Unit ---
 
 pub fn has_unit(env: &Env, unit_id: &BytesN<32>) -> bool {
@@ -336,6 +413,14 @@ pub fn get_unit(env: &Env, unit_id: &BytesN<32>) -> Option<Unit> {
     let timestamp_key = Symbol::new(env, "last_transferred_at");
     if !fields.contains_key(timestamp_key.clone()) {
         fields.set(timestamp_key, 0u64.into_val(env));
+    }
+    let hardware_key = Symbol::new(env, "hardware_pubkey");
+    if !fields.contains_key(hardware_key.clone()) {
+        fields.set(hardware_key, Option::<BytesN<65>>::None.into_val(env));
+    }
+    let tap_key = Symbol::new(env, "last_tap_counter");
+    if !fields.contains_key(tap_key.clone()) {
+        fields.set(tap_key, 0u32.into_val(env));
     }
     let normalized: Val = fields.into_val(env);
     Some(Unit::try_from_val(env, &normalized).expect("invalid unit storage"))

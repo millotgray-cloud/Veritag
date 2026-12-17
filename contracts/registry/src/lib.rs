@@ -8,20 +8,27 @@ pub mod types;
 use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String, Vec};
 
 use crate::events::{
-    BatchCommitted, BatchFrozen, BatchRecalled, BatchTransferLimitUpdated, BatchUnfrozen,
-    BrandActionExecuted, BrandActionProposed, BrandRegistered, BrandVerified, ClaimFiled,
-    ClaimResolved, DuplicateAttempt, ServiceCenterRegistered, ServiceCenterRevoked,
-    ServiceCenterTierUpdated, TransferCancelled, TransferOffered, UnitActivated, UnitFlagged,
-    UnitRetired, UnitTransferred, WarrantyExtended,
+    BatchCommitted, BatchFrozen, BatchMetadataUpdated, BatchRecalled, BatchTransferLimitUpdated,
+    BatchUnfrozen, BrandActionExecuted, BrandActionProposed, BrandRegistered, BrandVerified,
+    ClaimFiled, ClaimResolved, ContractUpgraded, CustodyCheckpointRecorded, DuplicateAttempt,
+    ServiceCenterRegistered, ServiceCenterRevoked, ServiceCenterTierUpdated, TransferCancelled,
+    TransferOffered, UnitActivated, UnitFlagged, UnitRetired, UnitTransferred, WarrantyExtended,
 };
 use crate::types::{
     Batch, BatchStatus, Brand, BrandAction, BrandActionProposal, BrandAdminConfig, Claim,
-    ClaimOutcome, Config, RecallInfo, RegistryError, ServiceCenter, TransferOffer, Unit,
-    UnitRetirement, UnitStatus, UnitView, VerifyResult, VerifyStatus, DEFAULT_MAX_CLAIMS_PER_UNIT,
-    MAX_WARRANTY_MONTHS, SECONDS_PER_MONTH, TRANSFER_COOLDOWN_SECONDS,
+    ClaimOutcome, Config, CustodyCheckpoint, RecallInfo, RegistryError, ServiceCenter,
+    TransferOffer, Unit, UnitRetirement, UnitStatus, UnitView, VerifyResult, VerifyStatus,
+    DEFAULT_MAX_CLAIMS_PER_UNIT, MAX_CUSTODY_CHECKPOINTS, MAX_WARRANTY_MONTHS, SECONDS_PER_MONTH,
+    TRANSFER_COOLDOWN_SECONDS,
 };
 
 const MAX_DOMAIN_LEN: u32 = 253;
+
+struct HardwareAttestation {
+    chip_pubkey: BytesN<65>,
+    tap_counter: u32,
+    signature: BytesN<64>,
+}
 
 #[contract]
 pub struct VeritagRegistry;
@@ -69,6 +76,17 @@ impl VeritagRegistry {
 
         config.admin = new_admin;
         storage::set_config(&env, &config);
+        Ok(())
+    }
+
+    /// Replaces the registry contract executable with an uploaded WASM hash (admin only).
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), RegistryError> {
+        let config = storage::get_config(&env).ok_or(RegistryError::NotInitialized)?;
+        config.admin.require_auth();
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        storage::extend_instance_ttl(&env);
+        ContractUpgraded { new_wasm_hash }.publish(&env);
         Ok(())
     }
 
@@ -335,6 +353,102 @@ impl VeritagRegistry {
         Ok(())
     }
 
+    /// Authorizes a supply chain actor to submit custody checkpoints for a brand.
+    pub fn register_custody_actor(
+        env: Env,
+        brand: Address,
+        actor: Address,
+    ) -> Result<(), RegistryError> {
+        let brand_record = storage::get_brand(&env, &brand).ok_or(RegistryError::BrandNotFound)?;
+        Self::require_single_brand_admin(&brand_record)?;
+        storage::set_custody_actor(&env, &brand, &actor, true);
+        storage::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Revokes a supply chain actor's custody checkpoint authorization.
+    pub fn revoke_custody_actor(
+        env: Env,
+        brand: Address,
+        actor: Address,
+    ) -> Result<(), RegistryError> {
+        let brand_record = storage::get_brand(&env, &brand).ok_or(RegistryError::BrandNotFound)?;
+        Self::require_single_brand_admin(&brand_record)?;
+        storage::set_custody_actor(&env, &brand, &actor, false);
+        storage::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn is_custody_actor(env: Env, brand: Address, actor: Address) -> bool {
+        storage::is_custody_actor(&env, &brand, &actor)
+    }
+
+    /// Records an ordered custody or cold chain checkpoint for a batch.
+    pub fn record_batch_checkpoint(
+        env: Env,
+        actor: Address,
+        brand: Address,
+        batch_id: BytesN<32>,
+        checkpoint_type: u32,
+        location_hash: BytesN<32>,
+        telemetry_hash: BytesN<32>,
+    ) -> Result<u32, RegistryError> {
+        actor.require_auth();
+        if !storage::is_custody_actor(&env, &brand, &actor) {
+            return Err(RegistryError::NotAuthorized);
+        }
+
+        let batch =
+            storage::get_batch(&env, &brand, &batch_id).ok_or(RegistryError::BatchNotFound)?;
+        match batch.status {
+            BatchStatus::Recalled => return Err(RegistryError::BatchRecalled),
+            BatchStatus::Expired => return Err(RegistryError::BatchExpired),
+            BatchStatus::Active => {}
+        }
+
+        let sequence = storage::get_batch_checkpoint_count(&env, &brand, &batch_id);
+        if sequence >= MAX_CUSTODY_CHECKPOINTS {
+            return Err(RegistryError::CheckpointLimitReached);
+        }
+
+        let recorded_at = env.ledger().timestamp();
+        let checkpoint = CustodyCheckpoint {
+            actor: actor.clone(),
+            checkpoint_type,
+            location_hash: location_hash.clone(),
+            telemetry_hash: telemetry_hash.clone(),
+            recorded_at,
+        };
+        storage::set_batch_checkpoint(&env, &brand, &batch_id, sequence, &checkpoint);
+        storage::set_batch_checkpoint_count(&env, &brand, &batch_id, sequence.saturating_add(1));
+        storage::extend_instance_ttl(&env);
+
+        CustodyCheckpointRecorded {
+            brand,
+            batch_id,
+            actor,
+            sequence,
+            checkpoint_type,
+            location_hash,
+            telemetry_hash,
+            recorded_at,
+        }
+        .publish(&env);
+        Ok(sequence)
+    }
+
+    pub fn get_batch_checkpoint_count(env: Env, brand: Address, batch_id: BytesN<32>) -> u32 {
+        storage::get_batch_checkpoint_count(&env, &brand, &batch_id)
+    }
+
+    pub fn get_batch_checkpoints(
+        env: Env,
+        brand: Address,
+        batch_id: BytesN<32>,
+    ) -> Vec<CustodyCheckpoint> {
+        storage::get_batch_checkpoints(&env, &brand, &batch_id)
+    }
+
     // -------------------------------------------------------------------------
     // Production Batches
     // -------------------------------------------------------------------------
@@ -417,6 +531,38 @@ impl VeritagRegistry {
         Ok(())
     }
 
+    /// Updates a batch's optional metadata digest (single brand admin only).
+    pub fn update_batch_metadata_cid(
+        env: Env,
+        brand: Address,
+        batch_id: BytesN<32>,
+        metadata_cid: Option<BytesN<32>>,
+    ) -> Result<(), RegistryError> {
+        let brand_record = storage::get_brand(&env, &brand).ok_or(RegistryError::BrandNotFound)?;
+        Self::require_single_brand_admin(&brand_record)?;
+        Self::update_batch_metadata_cid_internal(&env, brand, batch_id, metadata_cid)
+    }
+
+    fn update_batch_metadata_cid_internal(
+        env: &Env,
+        brand: Address,
+        batch_id: BytesN<32>,
+        metadata_cid: Option<BytesN<32>>,
+    ) -> Result<(), RegistryError> {
+        let mut batch =
+            storage::get_batch(env, &brand, &batch_id).ok_or(RegistryError::BatchNotFound)?;
+        batch.metadata_cid = metadata_cid.clone();
+        storage::set_batch(env, &brand, &batch_id, &batch);
+        storage::extend_instance_ttl(env);
+        BatchMetadataUpdated {
+            brand,
+            batch_id,
+            metadata_cid,
+        }
+        .publish(env);
+        Ok(())
+    }
+
     // -------------------------------------------------------------------------
     // Unit Lifecycle: Activation & Resale Transfers
     // -------------------------------------------------------------------------
@@ -431,16 +577,103 @@ impl VeritagRegistry {
         secret: Bytes,
         first_owner: Address,
     ) -> Result<BytesN<32>, RegistryError> {
+        Self::activate_internal(
+            &env,
+            brand,
+            batch_id,
+            serial_hash,
+            proof,
+            secret,
+            first_owner,
+            None,
+        )
+    }
+
+    /// Activates a unit while verifying a P-256 NFC or secure element tap attestation.
+    /// (Soroban caps exported function names at 32 characters.)
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_with_attestation(
+        env: Env,
+        brand: Address,
+        batch_id: BytesN<32>,
+        serial_hash: BytesN<32>,
+        proof: Vec<BytesN<32>>,
+        secret: Bytes,
+        first_owner: Address,
+        chip_pubkey: BytesN<65>,
+        tap_counter: u32,
+        signature: BytesN<64>,
+    ) -> Result<BytesN<32>, RegistryError> {
+        Self::activate_internal(
+            &env,
+            brand,
+            batch_id,
+            serial_hash,
+            proof,
+            secret,
+            first_owner,
+            Some(HardwareAttestation {
+                chip_pubkey,
+                tap_counter,
+                signature,
+            }),
+        )
+    }
+
+    /// Records a subsequent hardware tap for an activated unit with replay protection.
+    pub fn record_hardware_tap(
+        env: Env,
+        caller: Address,
+        unit_id: BytesN<32>,
+        tap_counter: u32,
+        signature: BytesN<64>,
+    ) -> Result<(), RegistryError> {
+        caller.require_auth();
+        let mut unit = storage::get_unit(&env, &unit_id).ok_or(RegistryError::UnitNotFound)?;
+        if caller != unit.owner {
+            return Err(RegistryError::NotAuthorized);
+        }
+        let chip_pubkey = unit
+            .hardware_pubkey
+            .clone()
+            .ok_or(RegistryError::InvalidHardwareAttestation)?;
+        if tap_counter <= unit.last_tap_counter {
+            return Err(RegistryError::HardwareCounterReplay);
+        }
+
+        let challenge_payload =
+            merkle::compute_hardware_challenge_payload(&env, &unit_id, &caller, tap_counter);
+        let challenge_digest = env.crypto().sha256(&challenge_payload);
+        env.crypto()
+            .secp256r1_verify(&chip_pubkey, &challenge_digest, &signature);
+
+        unit.last_tap_counter = tap_counter;
+        storage::set_unit(&env, &unit_id, &unit);
+        storage::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn activate_internal(
+        env: &Env,
+        brand: Address,
+        batch_id: BytesN<32>,
+        serial_hash: BytesN<32>,
+        proof: Vec<BytesN<32>>,
+        secret: Bytes,
+        first_owner: Address,
+        hardware: Option<HardwareAttestation>,
+    ) -> Result<BytesN<32>, RegistryError> {
         first_owner.require_auth();
 
-        let unit_id = merkle::compute_unit_id(&env, &brand, &batch_id, &serial_hash);
-        let existing_unit = storage::get_unit(&env, &unit_id);
+        let unit_id = merkle::compute_unit_id(env, &brand, &batch_id, &serial_hash);
+        let existing_unit = storage::get_unit(env, &unit_id);
         if let Some(unit) = &existing_unit {
             Self::ensure_unit_not_retired(unit)?;
         }
 
         let batch =
-            storage::get_batch(&env, &brand, &batch_id).ok_or(RegistryError::BatchNotFound)?;
+            storage::get_batch(env, &brand, &batch_id).ok_or(RegistryError::BatchNotFound)?;
         if batch.recalled {
             return Err(RegistryError::BatchRecalled);
         }
@@ -453,17 +686,35 @@ impl VeritagRegistry {
 
         if existing_unit.is_some() {
             DuplicateAttempt {
-                unit_id,
+                unit_id: unit_id.clone(),
                 caller: first_owner,
             }
-            .publish(&env);
+            .publish(env);
             return Err(RegistryError::UnitAlreadyActivated);
         }
 
-        let secret_hash = merkle::sha256_bytes(&env, &secret);
-        let leaf = merkle::compute_leaf(&env, &serial_hash, &secret_hash);
-        if !merkle::verify_proof(&env, &batch.merkle_root, &leaf, &proof) {
+        let secret_hash = merkle::sha256_bytes(env, &secret);
+        let leaf = merkle::compute_leaf(env, &serial_hash, &secret_hash);
+        if !merkle::verify_proof(env, &batch.merkle_root, &leaf, &proof) {
             return Err(RegistryError::InvalidProof);
+        }
+
+        if let Some(attestation) = &hardware {
+            if attestation.chip_pubkey.get(0) != Some(0x04) {
+                return Err(RegistryError::InvalidHardwareAttestation);
+            }
+            let challenge_payload = merkle::compute_hardware_challenge_payload(
+                env,
+                &unit_id,
+                &first_owner,
+                attestation.tap_counter,
+            );
+            let challenge_digest = env.crypto().sha256(&challenge_payload);
+            env.crypto().secp256r1_verify(
+                &attestation.chip_pubkey,
+                &challenge_digest,
+                &attestation.signature,
+            );
         }
 
         let now = env.ledger().timestamp();
@@ -482,15 +733,22 @@ impl VeritagRegistry {
             claims_used: 0,
             history_len: 1,
             duplicate_attempts: 0,
+            hardware_pubkey: hardware
+                .as_ref()
+                .map(|attestation| attestation.chip_pubkey.clone()),
+            last_tap_counter: hardware
+                .as_ref()
+                .map(|attestation| attestation.tap_counter)
+                .unwrap_or(0),
         };
 
-        storage::set_unit(&env, &unit_id, &unit);
+        storage::set_unit(env, &unit_id, &unit);
         storage::extend_batch_ttl(
-            &env,
+            env,
             &storage::DataKey::Batch(brand.clone(), batch_id.clone()),
             batch.warranty_months,
         );
-        storage::extend_instance_ttl(&env);
+        storage::extend_instance_ttl(env);
 
         UnitActivated {
             unit_id: unit_id.clone(),
@@ -499,7 +757,7 @@ impl VeritagRegistry {
             owner: first_owner,
             warranty_expiry,
         }
-        .publish(&env);
+        .publish(env);
 
         Ok(unit_id)
     }
@@ -1017,7 +1275,7 @@ impl VeritagRegistry {
         storage::get_batch(&env, &brand, &batch_id)
     }
 
-    /// Returns the immutable optional document digest for a committed batch.
+    /// Returns the current optional document digest for a committed batch.
     pub fn get_batch_metadata_cid(
         env: Env,
         brand: Address,
@@ -1259,6 +1517,8 @@ impl VeritagRegistry {
             history_len: unit.history_len,
             duplicate_attempts: unit.duplicate_attempts,
             batch_recalled,
+            hardware_pubkey: unit.hardware_pubkey,
+            last_tap_counter: unit.last_tap_counter,
         }
     }
 }
@@ -1347,6 +1607,9 @@ impl VeritagRegistry {
                     .ok_or(RegistryError::ServiceCenterNotAuthorized)?;
             }
             BrandAction::ConfigureAdmins(config) => Self::validate_admin_config(config)?,
+            BrandAction::UpdateBatchMetadata(batch_id, _) => {
+                storage::get_batch(env, brand, batch_id).ok_or(RegistryError::BatchNotFound)?;
+            }
             _ => (),
         }
         Ok(())
@@ -1392,6 +1655,14 @@ impl VeritagRegistry {
             }
             BrandAction::ConfigureAdmins(config) => {
                 Self::replace_brand_admins(env, brand, record, config.clone())?
+            }
+            BrandAction::UpdateBatchMetadata(batch_id, metadata_cid) => {
+                Self::update_batch_metadata_cid_internal(
+                    env,
+                    brand.clone(),
+                    batch_id.clone(),
+                    metadata_cid.clone(),
+                )?
             }
         }
         proposal.executed = true;

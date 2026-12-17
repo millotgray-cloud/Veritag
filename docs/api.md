@@ -19,11 +19,17 @@ The spec covers every endpoint listed below and includes request/response schema
 
 ## Authentication & Passkey Wallets
 
+### `GET /api/auth/sep10/challenge?account=G...`
+Returns a server-signed SEP-10 challenge transaction XDR with sequence `0` and `manageData` operations for the client account and `web_auth_domain`.
+
+### `POST /api/auth/sep10/token`
+Verifies a client-signed SEP-10 challenge transaction (`{ "transaction": "<xdr>" }`), checking the server signature, sequence `0`, valid timebounds, the `<home_domain> auth` and `web_auth_domain` operations, and the client account signature. Returns `{ token, account }`.
+
 ### `POST /v1/auth/challenge`
 Issues a short-lived challenge message for a Stellar `G...` Ed25519 account or Soroban `C...` Passkey Smart Account.
 
 ### `POST /v1/auth/verify`
-Verifies an Ed25519 signature (for `G...` accounts) or a P-256 / WebAuthn assertion (for `C...` accounts) and returns an HS256 bearer token.
+Verifies an Ed25519 signature (for `G...` accounts) or a P-256 WebAuthn assertion (for `C...` accounts) and returns an HS256 bearer token. Passkey assertions must include `authenticatorDataHex` and `clientDataJsonBase64`; the backend validates the parsed `clientDataJSON` type, challenge, and origin, the authenticator RP ID hash, and the user presence flag. The legacy raw P-256 fallback is disabled unless `ALLOW_RAW_P256_FALLBACK=true` is explicitly configured.
 
 ### `POST /v1/wallets/passkey`
 Validates a 65-byte uncompressed SEC1 P-256 public key, computes the deterministic Soroban contract address via `AccountFactoryContract`, relays `deploy`, persists the wallet mapping, and returns `{ wallet, deployTxHash, token }`.
