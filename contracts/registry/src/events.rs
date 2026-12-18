@@ -33,6 +33,16 @@ pub struct BrandActionExecuted {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrandActionCancelled {
+    #[topic]
+    pub brand: Address,
+    #[topic]
+    pub proposal_id: u32,
+    pub caller: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrandRegistered {
     #[topic]
     pub brand: Address,
@@ -44,6 +54,22 @@ pub struct BrandRegistered {
 pub struct BrandVerified {
     #[topic]
     pub brand: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrandVerificationRevoked {
+    #[topic]
+    pub brand: Address,
+    pub reason_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrandDomainUpdated {
+    #[topic]
+    pub brand: Address,
+    pub domain: String,
 }
 
 #[contractevent]
@@ -100,12 +126,12 @@ pub struct BatchTransferLimitUpdated {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BatchMetadataUpdated {
+pub struct BatchClaimLimitUpdated {
     #[topic]
     pub brand: Address,
     #[topic]
     pub batch_id: BytesN<32>,
-    pub metadata_cid: Option<BytesN<32>>,
+    pub max_claims: Option<u32>,
 }
 
 #[contractevent]
@@ -191,6 +217,22 @@ pub struct UnitFlagged {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnitReportedStolen {
+    #[topic]
+    pub unit_id: BytesN<32>,
+    pub report_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnitUnflagged {
+    #[topic]
+    pub unit_id: BytesN<32>,
+    pub resolution_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnitRetired {
     #[topic]
     pub unit_id: BytesN<32>,
@@ -214,6 +256,17 @@ pub struct BatchRecalled {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchRecallAmended {
+    #[topic]
+    pub brand: Address,
+    #[topic]
+    pub batch_id: BytesN<32>,
+    pub severity: u32,
+    pub notice_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BatchFrozen {
     #[topic]
     pub brand: Address,
@@ -232,16 +285,7 @@ pub struct BatchUnfrozen {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CustodyCheckpointRecorded {
-    #[topic]
-    pub brand: Address,
-    #[topic]
-    pub batch_id: BytesN<32>,
-    #[topic]
-    pub actor: Address,
-    pub sequence: u32,
-    pub checkpoint_type: u32,
-    pub location_hash: BytesN<32>,
-    pub telemetry_hash: BytesN<32>,
-    pub recorded_at: u64,
+pub struct RegistryPaused {
+    pub paused: bool,
+    pub admin: Address,
 }

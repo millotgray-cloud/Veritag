@@ -7,6 +7,7 @@ export interface BackendConfig {
   accountFactoryContractId: string;
   passkeyAccountWasmHash: string;
   registryAdminSecret: string;
+  adminAccounts?: string[];
   sponsorSecret: string;
   databaseUrl: string;
   port: number;
@@ -35,6 +36,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
       env.PASSKEY_ACCOUNT_WASM_HASH ??
       "d1fac387cf017ab59c6aa425090685d55d624d759aa1a6d808cce03b38cf263f",
     registryAdminSecret: env.REGISTRY_ADMIN_SECRET ?? "",
+    adminAccounts: (env.ADMIN_ACCOUNTS ?? "")
+      .split(",")
+      .map((account) => account.trim())
+      .filter((account) => account.length > 0),
     sponsorSecret: env.SPONSOR_SECRET ?? "",
     databaseUrl: env.DATABASE_URL ?? "postgres://veritag:veritag@localhost:5432/veritag",
     port: Number(env.BACKEND_PORT ?? 4000),

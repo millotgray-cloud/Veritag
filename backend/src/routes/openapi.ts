@@ -344,7 +344,7 @@ const openapiSpec = {
         tags: ["Passkey Wallets"],
         summary: "Create a Passkey Smart Account",
         description:
-          "Validates the P-256 public key, computes the deterministic contract address, deploys it via AccountFactory, and returns a JWT.",
+          "Validates the P-256 public key, computes the deterministic contract address, and deploys it via AccountFactory. Complete `/v1/auth/challenge` and `/v1/auth/verify` with a P-256 assertion to obtain a JWT.",
         requestBody: {
           required: true,
           content: {
@@ -371,13 +371,13 @@ const openapiSpec = {
                   properties: {
                     wallet:       { $ref: "#/components/schemas/PasskeyWallet" },
                     deployTxHash: { type: "string" },
-                    token:        { type: "string" },
                   },
                 },
               },
             },
           },
           "400": { description: "Invalid payload", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+          "409": { description: "PasskeyWalletExists", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
           "429": { description: "Rate limit exceeded" },
         },
       },
@@ -392,14 +392,13 @@ const openapiSpec = {
         ],
         responses: {
           "200": {
-            description: "Wallet record and JWT",
+            description: "Wallet record",
             content: {
               "application/json": {
                 schema: {
                   type: "object",
                   properties: {
                     wallet: { $ref: "#/components/schemas/PasskeyWallet" },
-                    token:  { type: "string" },
                   },
                 },
               },
@@ -443,6 +442,7 @@ const openapiSpec = {
       post: {
         tags: ["Brand Registration"],
         summary: "Register or update a brand",
+        description: "Registers or updates the authenticated brand. Verification status is server-managed and only retained when the domain is unchanged.",
         security: [{ BearerAuth: [] }],
         requestBody: {
           required: true,
@@ -453,7 +453,6 @@ const openapiSpec = {
                 required: ["domain"],
                 properties: {
                   domain:       { type: "string", minLength: 3, maxLength: 253, example: "example.com" },
-                  verified:     { type: "boolean" },
                   signedTxXdr:  { type: "string" },
                 },
               },
@@ -1003,7 +1002,7 @@ const openapiSpec = {
       post: {
         tags: ["Relayer"],
         summary: "Run an on-demand TTL extension sweep",
-        description: "Extends TTL for active batches and units approaching expiry.",
+        description: "Admin-only endpoint that extends TTL for active batches and units approaching expiry.",
         security: [{ BearerAuth: [] }],
         responses: {
           "200": {
@@ -1022,6 +1021,7 @@ const openapiSpec = {
             },
           },
           "401": { description: "Unauthorized" },
+          "403": { description: "Forbidden" },
         },
       },
     },

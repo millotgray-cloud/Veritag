@@ -3,9 +3,8 @@ use soroban_sdk::{
 };
 
 use crate::types::{
-    Batch, BatchStatus, Brand, BrandActionProposal, BrandAdminConfig, Claim, Config,
-    CustodyCheckpoint, RecallInfo, ServiceCenter, TransferOffer, Unit, UnitRetirement,
-    SECONDS_PER_MONTH,
+    ActivationCommitment, Batch, BatchStatus, Brand, BrandActionProposal, BrandAdminConfig, Claim,
+    Config, RecallInfo, ServiceCenter, TransferOffer, Unit, UnitRetirement, SECONDS_PER_MONTH,
 };
 
 /// Storage layout used before optional expiration was introduced.
@@ -49,6 +48,10 @@ pub const WARRANTY_TTL_BUFFER_LEDGERS: u32 = 90 * DAY_IN_LEDGERS;
 /// Safety margin added to temporary transfer offer TTL (~1 day).
 pub const OFFER_TTL_BUFFER_LEDGERS: u32 = DAY_IN_LEDGERS;
 
+/// Lifetime of a pending activation commitment in ledgers and seconds (~1 hour).
+pub const ACTIVATION_COMMITMENT_TTL_LEDGERS: u32 = 720;
+pub const ACTIVATION_COMMITMENT_TTL_SECONDS: u64 = 3_600;
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataKey {
@@ -62,9 +65,7 @@ pub enum DataKey {
     UnitRetirement(BytesN<32>),
     Offer(BytesN<32>),
     Claim(BytesN<32>, u32),
-    CustodyActor(Address, Address),
-    BatchCheckpointCount(Address, BytesN<32>),
-    BatchCheckpoint(Address, BytesN<32>, u32),
+    ActivationCommitment(BytesN<32>),
 }
 
 fn clamp_ttl(env: &Env, threshold: u32, extend_to: u32) -> (u32, u32) {
@@ -96,7 +97,7 @@ pub fn extend_persistent_baseline(env: &Env, key: &DataKey) {
 pub fn extend_unit_ttl_for_warranty(env: &Env, key: &DataKey, warranty_expiry: u64) {
     let now = env.ledger().timestamp();
     let remaining_secs = warranty_expiry.saturating_sub(now);
-    let warranty_ledgers = (remaining_secs / SECONDS_PER_LEDGER) as u32;
+    let warranty_ledgers = u32::try_from(remaining_secs / SECONDS_PER_LEDGER).unwrap_or(u32::MAX);
     let target = warranty_ledgers
         .saturating_add(WARRANTY_TTL_BUFFER_LEDGERS)
         .max(PERSISTENT_BUMP_AMOUNT);
@@ -111,7 +112,7 @@ pub fn extend_unit_ttl_for_warranty(env: &Env, key: &DataKey, warranty_expiry: u
 
 pub fn extend_batch_ttl(env: &Env, key: &DataKey, warranty_months: u32) {
     let warranty_secs = (warranty_months as u64).saturating_mul(SECONDS_PER_MONTH);
-    let warranty_ledgers = (warranty_secs / SECONDS_PER_LEDGER) as u32;
+    let warranty_ledgers = u32::try_from(warranty_secs / SECONDS_PER_LEDGER).unwrap_or(u32::MAX);
     let target = warranty_ledgers
         .saturating_add(WARRANTY_TTL_BUFFER_LEDGERS)
         .max(PERSISTENT_BUMP_AMOUNT);
@@ -157,6 +158,9 @@ pub fn get_brand(env: &Env, brand: &Address) -> Option<Brand> {
         .storage()
         .persistent()
         .get(&DataKey::Brand(brand.clone()))?;
+    if let Ok(record) = Brand::try_from_val(env, &value) {
+        return Some(record);
+    }
     let fields = Map::<Symbol, Val>::try_from_val(env, &value).expect("invalid brand storage");
     Some(if fields.len() == 4 {
         let legacy = LegacyBrand::try_from_val(env, &value).expect("invalid brand storage");
@@ -277,6 +281,10 @@ pub fn get_batch(env: &Env, brand: &Address, batch_id: &BytesN<32>) -> Option<Ba
     if !fields.contains_key(max_claims_key.clone()) {
         fields.set(max_claims_key, None::<u32>.into_val(env));
     }
+    let commit_reveal_key = Symbol::new(env, "require_commit_reveal");
+    if !fields.contains_key(commit_reveal_key.clone()) {
+        fields.set(commit_reveal_key, false.into_val(env));
+    }
     let normalized: Val = fields.into_val(env);
     let mut batch = Batch::try_from_val(env, &normalized).expect("invalid batch storage");
     // Time advances without a transaction. Derive the effective status on every read.
@@ -306,9 +314,18 @@ pub fn get_batch_recall_info(
     brand: &Address,
     batch_id: &BytesN<32>,
 ) -> Option<RecallInfo> {
-    env.storage()
+    let value: Val = env
+        .storage()
         .persistent()
-        .get(&DataKey::BatchRecallInfo(brand.clone(), batch_id.clone()))
+        .get(&DataKey::BatchRecallInfo(brand.clone(), batch_id.clone()))?;
+    // Recall records created before amendment support do not carry `amended_at`.
+    let mut fields = Map::<Symbol, Val>::try_from_val(env, &value).expect("invalid recall storage");
+    let amended_key = Symbol::new(env, "amended_at");
+    if !fields.contains_key(amended_key.clone()) {
+        fields.set(amended_key, None::<u64>.into_val(env));
+    }
+    let normalized: Val = fields.into_val(env);
+    Some(RecallInfo::try_from_val(env, &normalized).expect("invalid recall storage"))
 }
 
 pub fn set_batch_recall_info(
@@ -409,21 +426,20 @@ pub fn get_unit(env: &Env, unit_id: &BytesN<32>) -> Option<Unit> {
         .storage()
         .persistent()
         .get(&DataKey::Unit(unit_id.clone()))?;
-    let mut fields = Map::<Symbol, Val>::try_from_val(env, &value).expect("invalid unit storage");
-    let timestamp_key = Symbol::new(env, "last_transferred_at");
-    if !fields.contains_key(timestamp_key.clone()) {
-        fields.set(timestamp_key, 0u64.into_val(env));
-    }
-    let hardware_key = Symbol::new(env, "hardware_pubkey");
-    if !fields.contains_key(hardware_key.clone()) {
-        fields.set(hardware_key, Option::<BytesN<65>>::None.into_val(env));
-    }
-    let tap_key = Symbol::new(env, "last_tap_counter");
-    if !fields.contains_key(tap_key.clone()) {
-        fields.set(tap_key, 0u32.into_val(env));
-    }
-    let normalized: Val = fields.into_val(env);
-    Some(Unit::try_from_val(env, &normalized).expect("invalid unit storage"))
+    let unit = match Unit::try_from_val(env, &value) {
+        Ok(unit) => unit,
+        Err(_) => {
+            let mut fields =
+                Map::<Symbol, Val>::try_from_val(env, &value).expect("invalid unit storage");
+            let timestamp_key = Symbol::new(env, "last_transferred_at");
+            if !fields.contains_key(timestamp_key.clone()) {
+                fields.set(timestamp_key, 0u64.into_val(env));
+            }
+            let normalized: Val = fields.into_val(env);
+            Unit::try_from_val(env, &normalized).expect("invalid unit storage")
+        }
+    };
+    Some(unit)
 }
 
 pub fn set_unit(env: &Env, unit_id: &BytesN<32>, unit: &Unit) {
@@ -463,8 +479,9 @@ pub fn set_offer(env: &Env, unit_id: &BytesN<32>, offer: &TransferOffer) {
 
     let now = env.ledger().timestamp();
     let remaining_secs = offer.expires_at.saturating_sub(now);
-    let offer_ledgers =
-        ((remaining_secs / SECONDS_PER_LEDGER) as u32).saturating_add(OFFER_TTL_BUFFER_LEDGERS);
+    let offer_ledgers = u32::try_from(remaining_secs / SECONDS_PER_LEDGER)
+        .unwrap_or(u32::MAX)
+        .saturating_add(OFFER_TTL_BUFFER_LEDGERS);
     let (threshold, extend_to) = clamp_ttl(env, offer_ledgers, offer_ledgers);
     if extend_to > 0 {
         env.storage()
@@ -492,4 +509,47 @@ pub fn set_claim(env: &Env, unit_id: &BytesN<32>, claim: &Claim) {
     let key = DataKey::Claim(unit_id.clone(), claim.id);
     env.storage().persistent().set(&key, claim);
     extend_persistent_baseline(env, &key);
+}
+
+// --- Activation Commitments (Temporary Storage) ---
+
+pub fn has_activation_commitment(env: &Env, commitment: &BytesN<32>) -> bool {
+    env.storage()
+        .temporary()
+        .has(&DataKey::ActivationCommitment(commitment.clone()))
+}
+
+pub fn get_activation_commitment(
+    env: &Env,
+    commitment: &BytesN<32>,
+) -> Option<ActivationCommitment> {
+    env.storage()
+        .temporary()
+        .get(&DataKey::ActivationCommitment(commitment.clone()))
+}
+
+pub fn set_activation_commitment(
+    env: &Env,
+    commitment: &BytesN<32>,
+    record: &ActivationCommitment,
+) {
+    let key = DataKey::ActivationCommitment(commitment.clone());
+    env.storage().temporary().set(&key, record);
+    let (threshold, extend_to) = clamp_ttl(
+        env,
+        ACTIVATION_COMMITMENT_TTL_LEDGERS,
+        ACTIVATION_COMMITMENT_TTL_LEDGERS,
+    );
+    if extend_to > 0 {
+        env.storage()
+            .temporary()
+            .extend_ttl(&key, threshold, extend_to);
+    }
+}
+
+pub fn remove_activation_commitment(env: &Env, commitment: &BytesN<32>) {
+    let key = DataKey::ActivationCommitment(commitment.clone());
+    if env.storage().temporary().has(&key) {
+        env.storage().temporary().remove(&key);
+    }
 }

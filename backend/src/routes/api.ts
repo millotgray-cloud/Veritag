@@ -1,4 +1,4 @@
-import { Address, xdr } from "@stellar/stellar-sdk";
+import { Address, Keypair, StrKey, xdr } from "@stellar/stellar-sdk";
 import {
   computeLeaf,
   computeSecretHash,
@@ -63,6 +63,20 @@ function anonymizeAddress(addr: string): string {
 export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVariables }> {
   const router = new Hono<{ Variables: AppVariables }>();
 
+  const adminAccounts = new Set<string>(
+    (deps.config.adminAccounts ?? [])
+      .map((account) => account.trim())
+      .filter((account) => account.length > 0),
+  );
+  const registryAdminSecret = deps.config.registryAdminSecret;
+  if (
+    registryAdminSecret &&
+    registryAdminSecret !== "SAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4" &&
+    StrKey.isValidEd25519SecretSeed(registryAdminSecret)
+  ) {
+    adminAccounts.add(Keypair.fromSecret(registryAdminSecret).publicKey());
+  }
+
   const requireAuth = async (
     c: Context<{ Variables: AppVariables }>,
     next: () => Promise<void>,
@@ -81,6 +95,17 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
         401,
       );
     }
+  };
+
+  const requireAdmin = async (
+    c: Context<{ Variables: AppVariables }>,
+    next: () => Promise<void>,
+  ) => {
+    const callerAccount = c.get("callerAccount");
+    if (!callerAccount || !adminAccounts.has(callerAccount)) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+    await next();
   };
 
   const rateLimitWrite = (bucketPrefix: string) => {
@@ -202,6 +227,11 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       return c.json({ error: "Invalid passkey wallet payload", details: parsed.error.flatten() }, 400);
     }
 
+    const existingWallet = await deps.repo.getPasskeyWallet(parsed.data.credentialId);
+    if (existingWallet) {
+      return c.json({ error: "PasskeyWalletExists" }, 409);
+    }
+
     let pubKeyBuf: Buffer;
     try {
       pubKeyBuf = extractP256UncompressedPublicKey(Buffer.from(parsed.data.publicKeyHex, "hex"));
@@ -242,8 +272,7 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
     };
     await deps.repo.upsertPasskeyWallet(record);
 
-    const token = deps.auth.signToken(walletAddress);
-    return c.json({ wallet: record, deployTxHash: deployReceipt.txHash, token }, 201);
+    return c.json({ wallet: record, deployTxHash: deployReceipt.txHash }, 201);
   });
 
   router.get("/wallets/passkey/:credentialId", async (c) => {
@@ -252,8 +281,7 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
     if (!wallet) {
       return c.json({ error: "PasskeyWalletNotFound" }, 404);
     }
-    const token = deps.auth.signToken(wallet.walletAddress);
-    return c.json({ wallet, token });
+    return c.json({ wallet });
   });
 
   // ---------------------------------------------------------------------------
@@ -277,7 +305,6 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
   router.post("/brands/register", requireAuth, rateLimitWrite("brand-write"), async (c) => {
     const schema = z.object({
       domain: z.string().min(3).max(253),
-      verified: z.boolean().optional(),
       signedTxXdr: z.string().min(16).optional(),
     });
     const parsed = schema.safeParse(await c.req.json().catch(() => null));
@@ -286,7 +313,8 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
     }
     const caller = c.get("callerAccount");
     const existing = await deps.repo.getBrand(caller);
-    const verified = parsed.data.verified ?? existing?.verified ?? false;
+    const verified =
+      existing && existing.domain === parsed.data.domain ? existing.verified : false;
 
     const sponsored = await sponsorOptionalClientTx(
       parsed.data.signedTxXdr,
@@ -1303,10 +1331,16 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
     }
   });
 
-  router.post("/maintenance/ttl-sweep", requireAuth, rateLimitWrite("maintenance"), async (c) => {
-    const report = await deps.ttlWorker.runSweep();
-    return c.json(report);
-  });
+  router.post(
+    "/maintenance/ttl-sweep",
+    requireAuth,
+    requireAdmin,
+    rateLimitWrite("maintenance"),
+    async (c) => {
+      const report = await deps.ttlWorker.runSweep();
+      return c.json(report);
+    },
+  );
 
   return router;
 }
